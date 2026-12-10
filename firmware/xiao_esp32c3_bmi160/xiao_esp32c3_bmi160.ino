@@ -54,7 +54,7 @@ constexpr uint16_t TCP_PORT = 8080;
 // ============================================================================
 constexpr int      I2C_SDA_PIN  = 6;      // XIAO ESP32C3 D4 = GPIO 6
 constexpr int      I2C_SCL_PIN  = 7;      // XIAO ESP32C3 D5 = GPIO 7
-constexpr uint32_t I2C_CLOCK_HZ = 200000; // 200 kHz: fast & clean on jumper wires
+constexpr uint32_t I2C_CLOCK_HZ = 100000; // 100 kHz: rock-solid on breadboard, ~1.3 ms per 12-byte read
 
 constexpr uint8_t  BMI160_ADDR_PRIMARY   = 0x69; // SA0/SDO = HIGH (common default)
 constexpr uint8_t  BMI160_ADDR_SECONDARY = 0x68; // SA0/SDO = LOW
@@ -224,11 +224,31 @@ uint8_t detectBmi160Address() {
   const uint8_t candidates[2] = { BMI160_ADDR_PRIMARY, BMI160_ADDR_SECONDARY };
   for (int i = 0; i < 2; i++) {
     uint8_t chipId = 0;
-    if (bmiReadReg(candidates[i], REG_CHIP_ID, chipId) && chipId == BMI160_CHIP_ID_VALUE) {
-      return candidates[i];
+    if (bmiReadReg(candidates[i], REG_CHIP_ID, chipId)) {
+      Serial.printf("[IMU] Probe 0x%02X -> CHIP_ID=0x%02X\n", candidates[i], chipId);
+      if (chipId == BMI160_CHIP_ID_VALUE) {
+        return candidates[i];
+      }
     }
   }
   return 0x00;
+}
+
+void scanI2cDiagnostic() {
+  Serial.println("[I2C] Scanning bus (SDA=GPIO6/D4, SCL=GPIO7/D5)...");
+  int found = 0;
+  for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      uint8_t reg00 = 0xFF;
+      bmiReadReg(addr, 0x00, reg00);
+      Serial.printf("[I2C]   Found device at 0x%02X (reg 0x00 = 0x%02X)\n", addr, reg00);
+      found++;
+    }
+  }
+  if (found == 0) {
+    Serial.println("[I2C]   No I2C devices found! Check VCC->3V3, GND->GND, SDA->D4(IO6), SCL->D5(IO7), CS->3V3.");
+  }
 }
 
 bool bmiInitHardware() {
@@ -239,48 +259,59 @@ bool bmiInitHardware() {
       continue;
     }
 
-    // 1. Soft reset BMI160 to a known clean register state
+    // 1. Soft reset BMI160 and wait for clean boot
     if (!bmiWriteReg(addr, REG_CMD, CMD_SOFT_RESET)) { delay(80); continue; }
-    delay(120);
+    delay(200);
 
-    // 2. Re-verify CHIP_ID after reset (0xD1)
+    // 2. Re-verify CHIP_ID after reset (0xD1) with >=2ms suspend-mode spacing
     uint8_t chipId = 0;
     if (!bmiReadReg(addr, REG_CHIP_ID, chipId) || chipId != BMI160_CHIP_ID_VALUE) {
       delay(80);
       continue;
     }
+    delay(5);
 
-    // 3. Switch Accelerometer to Normal Mode (datasheet max startup 3.8 ms)
+    // 3. Switch Accelerometer to Normal Mode (0x11)
     if (!bmiWriteReg(addr, REG_CMD, CMD_ACC_NORMAL)) { delay(80); continue; }
-    delay(20);
-
-    // 4. Switch Gyroscope to Normal Mode (datasheet max startup 80 ms)
-    if (!bmiWriteReg(addr, REG_CMD, CMD_GYR_NORMAL)) { delay(80); continue; }
     delay(100);
+    uint8_t pmu = 0, errReg = 0;
+    bmiReadReg(addr, REG_PMU_STATUS, pmu);
+    delay(5);
+    bmiReadReg(addr, REG_ERR_REG, errReg);
+    delay(5);
+    Serial.printf("[IMU] After ACC_NORMAL(0x11): PMU=0x%02X, ERR=0x%02X\n", pmu, errReg);
 
-    // 5. Verify PMU_STATUS: bits[5:4]=01 (acc normal) and bits[3:2]=01 (gyr normal) -> 0x14
-    uint8_t pmu = 0;
-    if (!bmiReadReg(addr, REG_PMU_STATUS, pmu) || (pmu & 0x3C) != 0x14) {
-      Serial.printf("[IMU] Attempt %d: unexpected PMU_STATUS=0x%02X\n", attempt, pmu);
+    // 4. Configure Accel & Gyro ODR/Range BEFORE waking Gyro
+    bmiWriteReg(addr, REG_ACC_CONF, 0x19);  delay(5);
+    bmiWriteReg(addr, REG_ACC_RANGE, 0x0C); delay(5);
+    bmiWriteReg(addr, REG_GYR_CONF, 0x29);  delay(5); // Normal BWP (0x29), 200 Hz ODR
+    bmiWriteReg(addr, REG_GYR_RANGE, 0x00); delay(5);
+
+    // 5. Try Gyro Fast Start-up (0x17) -> Normal (0x15)
+    bmiWriteReg(addr, REG_CMD, 0x17);
+    delay(100);
+    bmiReadReg(addr, REG_PMU_STATUS, pmu);
+    delay(5);
+    bmiReadReg(addr, REG_ERR_REG, errReg);
+    delay(5);
+    Serial.printf("[IMU] After GYR_FAST(0x17)  : PMU=0x%02X, ERR=0x%02X\n", pmu, errReg);
+
+    bmiWriteReg(addr, REG_CMD, CMD_GYR_NORMAL);
+    delay(150);
+    bmiReadReg(addr, REG_PMU_STATUS, pmu);
+    delay(5);
+    bmiReadReg(addr, REG_ERR_REG, errReg);
+    delay(5);
+    Serial.printf("[IMU] After GYR_NORMAL(0x15): PMU=0x%02X, ERR=0x%02X\n", pmu, errReg);
+
+    if ((pmu & 0x30) != 0x10) {
       delay(80);
       continue;
     }
 
-    // 6. Configure Accel: OSR2 (~40 Hz DLPF), 200 Hz ODR (0x19); Range +/-16 g (0x0C)
-    if (!bmiWriteReg(addr, REG_ACC_CONF, 0x19))  { delay(50); continue; }
-    delay(5);
-    if (!bmiWriteReg(addr, REG_ACC_RANGE, 0x0C)) { delay(50); continue; }
-    delay(5);
-
-    // 7. Configure Gyro: OSR2 (~35 Hz DLPF), 200 Hz ODR (0x19); Range +/-2000 dps (0x00)
-    if (!bmiWriteReg(addr, REG_GYR_CONF, 0x19))  { delay(50); continue; }
-    delay(5);
-    if (!bmiWriteReg(addr, REG_GYR_RANGE, 0x00)) { delay(50); continue; }
-    delay(30);
-
     gBmiAddr = addr;
-    Serial.printf("[IMU] BMI160 initialised at 0x%02X (CHIP_ID=0x%02X, PMU=0x%02X)\n",
-                  gBmiAddr, chipId, pmu);
+    Serial.printf("[IMU] BMI160 initialised at 0x%02X (CHIP_ID=0x%02X, PMU=0x%02X, ERR=0x%02X)\n",
+                  gBmiAddr, chipId, pmu, errReg);
     return true;
   }
   return false;
@@ -642,6 +673,7 @@ void imuTask(void* /*pvParameters*/) {
   bool sensorOk = bmiInitHardware();
   if (!sensorOk) {
     Serial.println("[IMU] ERROR: BMI160 not detected at 0x69 or 0x68! Check SDA(D4/IO6), SCL(D5/IO7), CS->3V3.");
+    scanI2cDiagnostic();
     gLocalState = MeasureState::SENSOR_ERROR;
     gEstimator.valid = false;
     gEstimator.setWarning("BMI160 not responding on I2C (0x69/0x68)");
@@ -883,16 +915,23 @@ void handleCommand(String line) {
 
 void setupWiFi() {
 #if USE_ACCESS_POINT_MODE
+  WiFi.disconnect(true, true);
+  delay(100);
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
-  WiFi.setTxPower(WIFI_POWER_15dBm); // Stable RF power on XIAO ESP32C3
-  delay(200);
-  Serial.println("[WIFI] Access Point mode active (ensure external IPEX antenna is attached!).");
+  WiFi.setSleep(false);
+  bool apOk = WiFi.softAP(AP_SSID, AP_PASSWORD, 1, 0, 4); // Channel 1, visible, max 4 clients
+  WiFi.setTxPower(WIFI_POWER_15dBm); // Strong, stable RF output on XIAO ESP32C3
+  delay(300);
+  Serial.printf("[WIFI] Access Point start: %s | MAC: %s | TxPower: %d\n",
+                apOk ? "OK" : "FAILED",
+                WiFi.softAPmacAddress().c_str(),
+                (int)WiFi.getTxPower());
   Serial.print  ("[WIFI] SSID     : "); Serial.println(AP_SSID);
   Serial.print  ("[WIFI] Password : "); Serial.println(AP_PASSWORD);
   Serial.print  ("[WIFI] ESP32 IP : "); Serial.println(WiFi.softAPIP());
 #else
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.begin(STA_SSID, STA_PASSWORD);
   WiFi.setTxPower(WIFI_POWER_15dBm);

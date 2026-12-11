@@ -7,6 +7,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
 # Logs & temporary files
 *.log
 *.csv

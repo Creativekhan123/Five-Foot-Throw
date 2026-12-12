@@ -1,6 +1,6 @@
 # Smart Height Tracker — ESP32 Wireless Maximum Height Measurement System
 
-A wireless vertical height-tracking system built with an **ESP32 DevKit V1**, an **MPU6050** 6-axis IMU, and a **Python CustomTkinter** desktop application.
+A wireless vertical height-tracking system built with a **Seeed Studio XIAO ESP32C3**, an **MPU6050** 6-axis IMU, and a **Python CustomTkinter** desktop application.
 
 When you press **Start**, the ESP32 treats its **current stationary position** as `0.00 ft` (regardless of height above the floor), estimates its 3D orientation to compensate for gravity, integrates world-frame vertical acceleration using microsecond timestamps, and latches the **maximum upward height reached**. Moving downwards never decreases the displayed peak. Pressing **Stop** pauses measurement while keeping the recorded peak.
 
@@ -17,24 +17,25 @@ Five-Foot Throw/
 ├── requirements.txt                                  # Python dependencies
 ├── platformio.ini                                    # pioarduino build/upload config
 ├── firmware/
-│   └── smart_height_tracker/
-│       └── smart_height_tracker.ino                  # ESP32 Arduino sketch (Arduino IDE & pioarduino)
+│   └── xiao_esp32c3_mpu6050/
+│       └── xiao_esp32c3_mpu6050.ino                  # XIAO ESP32C3 + MPU6050 sketch (Arduino IDE & pioarduino)
 └── README.md
 ```
 
 ---
 
-## 1. Hardware Wiring (ESP32 DevKit V1 ↔ MPU6050)
+## 1. Hardware Wiring (Seeed Studio XIAO ESP32C3 ↔ MPU6050)
 
-| ESP32 DevKit V1 | MPU6050 (GY-521) | Notes |
+| Seeed Studio XIAO ESP32C3 | MPU6050 (GY-521) | Notes |
 | :--- | :--- | :--- |
 | **3V3** | **VCC** | Safe 3.3 V power & I2C logic level |
 | **GND** | **GND** | Common ground |
-| **GPIO 21** | **SDA** | Hardware I2C data (400 kHz) |
-| **GPIO 22** | **SCL** | Hardware I2C clock (400 kHz) |
+| **D4 (GPIO 6)** | **SDA** | Hardware I2C data (200 kHz) |
+| **D5 (GPIO 7)** | **SCL** | Hardware I2C clock (200 kHz) |
+| **GND** (or open on GY-521) | **AD0** | `0x68` when LOW/open, `0x69` when 3V3 (both auto-detected) |
 
-- Confirmed I2C address: `0x68` (`WHO_AM_I = 0x68`).
-- Onboard blue LED (`GPIO 2`) turns **ON** while actively measuring and **OFF** when stopped or idle.
+- **Important:** Attach the external IPEX/u.FL Wi-Fi antenna to the XIAO ESP32C3 before powering on.
+- Confirmed I2C addresses auto-detected by firmware: `0x68` and `0x69` (`WHO_AM_I = 0x68` or compatible variants).
 
 ---
 
@@ -44,17 +45,17 @@ The firmware uses only built-in ESP32 libraries (`WiFi.h` and `Wire.h`) — no e
 
 ### Option A: pioarduino / PlatformIO (recommended in this workspace)
 ```powershell
-pio run -e smart_height_tracker -t upload
-pio device monitor -e smart_height_tracker
+pio run -e xiao_esp32c3_mpu6050 -t upload
+pio device monitor -e xiao_esp32c3_mpu6050
 ```
 
 ### Option B: Arduino IDE
-1. Open `firmware/smart_height_tracker/smart_height_tracker.ino`.
-2. Select **Tools → Board → esp32 → DOIT ESP32 DEVKIT V1** and your COM port.
+1. Open `firmware/xiao_esp32c3_mpu6050/xiao_esp32c3_mpu6050.ino`.
+2. Select **Tools → Board → esp32 → XIAO_ESP32C3** and your COM port.
 3. Click **Upload** and open Serial Monitor at **115200 baud**.
 
 ### Wi-Fi Mode Selection
-In `firmware/smart_height_tracker/smart_height_tracker.ino`:
+In `firmware/xiao_esp32c3_mpu6050/xiao_esp32c3_mpu6050.ino`:
 - **Default — ESP32 Access Point Mode (`#define USE_ACCESS_POINT_MODE 1`):**
   - No router or internet needed.
   - Connect your laptop Wi-Fi to **`SmartHeightTracker`** (password: **`height1234`**).

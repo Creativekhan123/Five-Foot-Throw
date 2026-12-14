@@ -173,11 +173,19 @@ class SmartHeightTrackerApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=82, weight="bold"),
             text_color=TEXT_PRIMARY,
         )
-        self.feet_label.grid(row=1, column=0, columnspan=2, pady=(4, 10))
+        self.feet_label.grid(row=1, column=0, columnspan=2, pady=(4, 2))
+
+        self.target_label = ctk.CTkLabel(
+            hero_card,
+            text=f"Goal: {config.TARGET_HEIGHT_FT:.2f} ft  |  Throw or lift to begin",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=TEXT_MUTED,
+        )
+        self.target_label.grid(row=2, column=0, columnspan=2, pady=(0, 10))
 
         # Secondary boxes: Metres and Centimetres
         meters_box = ctk.CTkFrame(hero_card, fg_color=BG_SUBCARD, corner_radius=12)
-        meters_box.grid(row=2, column=0, sticky="ew", padx=(22, 8), pady=(0, 16))
+        meters_box.grid(row=3, column=0, sticky="ew", padx=(22, 8), pady=(0, 16))
         ctk.CTkLabel(
             meters_box,
             text="METRES",
@@ -193,7 +201,7 @@ class SmartHeightTrackerApp(ctk.CTk):
         self.meters_label.pack(pady=(0, 12))
 
         cm_box = ctk.CTkFrame(hero_card, fg_color=BG_SUBCARD, corner_radius=12)
-        cm_box.grid(row=2, column=1, sticky="ew", padx=(8, 22), pady=(0, 16))
+        cm_box.grid(row=3, column=1, sticky="ew", padx=(8, 22), pady=(0, 16))
         ctk.CTkLabel(
             cm_box,
             text="CENTIMETRES",
@@ -216,7 +224,7 @@ class SmartHeightTrackerApp(ctk.CTk):
             text_color=TEXT_MUTED,
             wraplength=660,
         )
-        self.notice_label.grid(row=3, column=0, columnspan=2, padx=20, pady=(0, 16))
+        self.notice_label.grid(row=4, column=0, columnspan=2, padx=20, pady=(0, 16))
 
         # ---- Control Buttons ----
         ctrl_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -435,6 +443,29 @@ class SmartHeightTrackerApp(ctk.CTk):
         self.feet_label.configure(text=f"{feet:.2f} ft")
         self.meters_label.configure(text=f"{meters:.3f} m")
         self.cm_label.configure(text=f"{cm:.1f} cm")
+
+        if meters < 0.02:
+            self.target_label.configure(
+                text=f"Goal: {config.TARGET_HEIGHT_FT:.2f} ft  |  Ready",
+                text_color=TEXT_MUTED,
+            )
+        else:
+            diff_ft = feet - config.TARGET_HEIGHT_FT
+            if abs(diff_ft) <= 0.15:
+                self.target_label.configure(
+                    text=f"Goal: {config.TARGET_HEIGHT_FT:.2f} ft  |  {diff_ft:+.2f} ft (On Target!)",
+                    text_color=COLOR_OK,
+                )
+            elif diff_ft < 0:
+                self.target_label.configure(
+                    text=f"Goal: {config.TARGET_HEIGHT_FT:.2f} ft  |  {abs(diff_ft):.2f} ft short",
+                    text_color=COLOR_INFO,
+                )
+            else:
+                self.target_label.configure(
+                    text=f"Goal: {config.TARGET_HEIGHT_FT:.2f} ft  |  +{diff_ft:.2f} ft over",
+                    text_color=COLOR_WARN,
+                )
 
     def _set_pill(
         self, dot: ctk.CTkLabel, label: ctk.CTkLabel, text: str, color: str

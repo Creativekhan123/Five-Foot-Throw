@@ -17,6 +17,7 @@ RECONNECT_DELAY_S = 2.0
 # GUI polling interval (milliseconds)
 UI_POLL_INTERVAL_MS = 40
 
-# Unit conversions
+# Unit conversions & game target
 METERS_TO_FEET = 3.280839895
 METERS_TO_CM = 100.0
+TARGET_HEIGHT_FT = 5.00

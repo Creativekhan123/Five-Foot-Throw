@@ -90,6 +90,8 @@ constexpr float RAD_TO_DEG_F   = 57.295779513f;
 // ============================================================================
 constexpr uint32_t SAMPLE_RATE_HZ      = 200;
 constexpr uint32_t SAMPLE_PERIOD_MS    = 1000 / SAMPLE_RATE_HZ; // 5 ms
+static_assert(pdMS_TO_TICKS(SAMPLE_PERIOD_MS) >= 1,
+              "FreeRTOS tick rate must be >= 200 Hz for deterministic 5 ms sampling");
 constexpr uint32_t TELEMETRY_PERIOD_MS = 50;                    // 20 Hz to GUI
 constexpr uint32_t WIFI_RETRY_MS       = 5000;
 
@@ -99,9 +101,9 @@ constexpr float    BOOT_CAL_MAX_STD_G = 0.035f;
 
 // START zero-reference capture (0.30 s stationary window)
 constexpr uint16_t ZERO_REF_SAMPLES      = 60;
-constexpr uint16_t ZERO_REF_MAX_WAIT     = 300;   // 1.5 s max wait for stillness
-constexpr float    ZERO_REF_MAX_GYRO     = 15.0f; // deg/s
-constexpr float    ZERO_REF_MAX_ACC_STEP = 0.035f; // g sample-to-sample delta
+constexpr uint16_t ZERO_REF_MAX_WAIT     = 400;   // 2.0 s max wait for stillness
+constexpr float    ZERO_REF_MAX_GYRO     = 25.0f; // deg/s (tolerates slight hand hold tremor)
+constexpr float    ZERO_REF_MAX_ACC_STEP = 0.050f; // g sample-to-sample delta
 
 // Mahony AHRS gains (accelerometer correction gated to near-1g only)
 constexpr float AHRS_KP            = 1.20f;
@@ -110,11 +112,21 @@ constexpr float GRAVITY_GATE_MIN_G = 0.80f;
 constexpr float GRAVITY_GATE_MAX_G = 1.20f;
 
 // Vertical linear acceleration filtering & ZUPT stationary detector
-constexpr float    AZ_EMA_ALPHA           = 0.45f;
-constexpr float    STATIONARY_ACC_TOL_G   = 0.055f;
-constexpr float    STATIONARY_GYRO_DPS    = 8.0f;
-constexpr uint16_t STATIONARY_CONFIRM_CNT = 12;    // 60 ms continuously still
+constexpr float    AZ_EMA_ALPHA           = 0.75f; // Preserves crisp launch impulse @ 200 Hz
+constexpr float    STATIONARY_ACC_TOL_G   = 0.065f;
+constexpr float    STATIONARY_GYRO_DPS    = 14.0f;
+constexpr uint16_t STATIONARY_CONFIRM_CNT = 10;    // 50 ms continuously still
 constexpr float    BIAS_TRACK_ALPHA       = 0.01f; // Slow bias tracking only when stationary
+
+// Ballistic free-fall & catch-lock parameters (5-ft ball-throw mode)
+constexpr float    FREEFALL_ENTER_G       = 0.55f; // Allows mild off-center spin during free-fall
+constexpr float    FREEFALL_EXIT_G        = 0.72f; // Hysteresis exit on soft catch
+constexpr float    CATCH_IMPACT_G         = 1.45f; // Immediate catch/floor-bounce lock
+constexpr float    FREEFALL_MIN_VZ_MS     = 0.50f; // Require upward velocity before entering flight
+constexpr uint16_t FREEFALL_CONFIRM_CNT   = 4;     // 20 ms continuously in free-fall
+constexpr uint16_t CATCH_CONFIRM_CNT      = 4;     // 20 ms sustained non-free-fall for soft catch
+constexpr uint16_t MIN_FLIGHT_SAMPLES     = 10;    // 50 ms minimum flight before soft-catch exit
+constexpr uint16_t MAX_FLIGHT_SAMPLES     = 600;   // 3.0 s ballistic flight safety timeout
 
 // Safety sanity limits
 constexpr float    MAX_VALID_HEIGHT_M    = 25.0f;
@@ -342,6 +354,15 @@ public:
   uint16_t stillCount = 0;
   bool     stationary = true;
 
+  // Ballistic free-fall / catch-lock state (for ball throws)
+  bool     inBallisticFlight = false;
+  bool     throwLocked       = false;
+  uint16_t freeFallCount     = 0;
+  uint16_t catchCount        = 0;
+  uint16_t flightSamples     = 0;
+  float    preFallVzMs       = 0.0f;
+  float    preFallZM         = 0.0f;
+
   // START zero-reference accumulation
   uint16_t zeroSamples    = 0;
   uint16_t zeroWaitTicks  = 0;
@@ -400,6 +421,13 @@ public:
     maxHeightM = 0.0f;
     stillCount = STATIONARY_CONFIRM_CNT;
     stationary = true;
+    inBallisticFlight = false;
+    throwLocked       = false;
+    freeFallCount     = 0;
+    catchCount        = 0;
+    flightSamples     = 0;
+    preFallVzMs       = 0.0f;
+    preFallZM         = 0.0f;
     valid      = true;
     clearWarning();
   }
@@ -412,6 +440,13 @@ public:
     maxHeightM = 0.0f;
     stillCount = 0;
     stationary = true;
+    inBallisticFlight = false;
+    throwLocked       = false;
+    freeFallCount     = 0;
+    catchCount        = 0;
+    flightSamples     = 0;
+    preFallVzMs       = 0.0f;
+    preFallZM         = 0.0f;
     valid      = true;
     clearWarning();
   }
@@ -474,6 +509,10 @@ public:
   void updateAhrsAndHeight(float axG, float ayG, float azG,
                            float gxRad, float gyRad, float gzRad,
                            float dtSec) {
+    if (throwLocked) {
+      return;
+    }
+
     float aMagG = sqrtf(axG * axG + ayG * ayG + azG * azG);
 
     // 1) Mahony quaternion update with adaptive gravity gating
@@ -481,7 +520,7 @@ public:
     float wY = gyRad;
     float wZ = gzRad;
 
-    if (aMagG >= GRAVITY_GATE_MIN_G && aMagG <= GRAVITY_GATE_MAX_G) {
+    if (!inBallisticFlight && aMagG >= GRAVITY_GATE_MIN_G && aMagG <= GRAVITY_GATE_MAX_G) {
       float invA = 1.0f / aMagG;
       float axu = axG * invA;
       float ayu = ayG * invA;
@@ -522,7 +561,48 @@ public:
       qw *= invQ; qx *= invQ; qy *= invQ; qz *= invQ;
     }
 
-    // 2) World-frame vertical acceleration & gravity compensation
+    // 2) If already in ballistic free-fall, use exact gravity kinematics (-g)
+    //    instead of integrating noisy/spun accelerometer data in mid-air.
+    if (inBallisticFlight) {
+      stationary = false;
+      flightSamples++;
+
+      float prevVz = vzMs;
+      vzMs -= G_STANDARD_MS2 * dtSec;
+      zM   += 0.5f * (prevVz + vzMs) * dtSec;
+
+      if (isnan(zM) || isinf(zM) || fabsf(zM) > MAX_VALID_HEIGHT_M) {
+        valid = false;
+        setWarning("Integration diverged; press Reset and retry");
+        vzMs = 0.0f;
+        throwLocked = true;
+        return;
+      }
+
+      if (valid && zM > maxHeightM) {
+        maxHeightM = zM;
+      }
+
+      // Detect catch or ground landing to lock the recorded throw peak
+      bool impactExit = (aMagG >= CATCH_IMPACT_G);
+      bool softExit   = false;
+      if (aMagG >= FREEFALL_EXIT_G) {
+        catchCount++;
+        if (flightSamples >= MIN_FLIGHT_SAMPLES && catchCount >= CATCH_CONFIRM_CNT) {
+          softExit = true;
+        }
+      } else {
+        catchCount = 0;
+      }
+
+      if (impactExit || softExit || flightSamples >= MAX_FLIGHT_SAMPLES) {
+        throwLocked = true;
+        vzMs = 0.0f;
+      }
+      return;
+    }
+
+    // 3) World-frame vertical acceleration & gravity compensation
     float r20 = 2.0f * (qx * qz - qw * qy);
     float r21 = 2.0f * (qy * qz + qw * qx);
     float r22 = qw * qw - qx * qx - qy * qy + qz * qz;
@@ -530,7 +610,7 @@ public:
     float azWorldTotalMs2 = (r20 * axG + r21 * ayG + r22 * azG) * G_STANDARD_MS2;
     float azLinearRawMs2  = azWorldTotalMs2 - refGravityMs2;
 
-    // 3) Stationary detection (ZUPT)
+    // 4) Stationary detection (ZUPT)
     float gyroNormDps = sqrtf(gxRad * gxRad + gyRad * gyRad + gzRad * gzRad) * RAD_TO_DEG_F;
     bool sampleStill  = (fabsf(aMagG - (refGravityMs2 / G_STANDARD_MS2)) < STATIONARY_ACC_TOL_G) &&
                         (gyroNormDps < STATIONARY_GYRO_DPS);
@@ -542,17 +622,49 @@ public:
     }
     stationary = (stillCount >= STATIONARY_CONFIRM_CNT);
 
-    // 4) Low-pass filter vertical acceleration
+    // 5) Low-pass filter vertical acceleration
     azFiltMs2 = (AZ_EMA_ALPHA * azLinearRawMs2) + ((1.0f - AZ_EMA_ALPHA) * azFiltMs2);
 
     if (stationary) {
       vzMs      = 0.0f;
       prevAzMs2 = 0.0f;
       azFiltMs2 = 0.0f;
+      freeFallCount = 0;
+      // Suppress micro-drift before any real motion occurs
+      if (maxHeightM < 0.03f && fabsf(zM) < 0.04f) {
+        zM         = 0.0f;
+        maxHeightM = 0.0f;
+      }
       refGravityMs2 = (1.0f - BIAS_TRACK_ALPHA) * refGravityMs2 +
                       BIAS_TRACK_ALPHA * azWorldTotalMs2;
     } else {
-      // 5) Microsecond trapezoidal integration
+      // 6) Check for release into ballistic free-fall
+      if (aMagG < FREEFALL_ENTER_G && vzMs > FREEFALL_MIN_VZ_MS) {
+        freeFallCount++;
+        if (freeFallCount >= FREEFALL_CONFIRM_CNT) {
+          // Hand off cleanly from the last pre-release state using exact -g steps
+          vzMs = preFallVzMs;
+          zM   = preFallZM;
+          for (uint16_t k = 0; k < FREEFALL_CONFIRM_CNT; k++) {
+            float prevVz = vzMs;
+            vzMs -= G_STANDARD_MS2 * dtSec;
+            zM   += 0.5f * (prevVz + vzMs) * dtSec;
+            if (valid && zM > maxHeightM) {
+              maxHeightM = zM;
+            }
+          }
+          inBallisticFlight = true;
+          flightSamples     = FREEFALL_CONFIRM_CNT;
+          catchCount        = 0;
+          return;
+        }
+      } else {
+        freeFallCount = 0;
+        preFallVzMs   = vzMs;
+        preFallZM     = zM;
+      }
+
+      // 7) Microsecond trapezoidal integration (hand-lift / launch phase)
       float prevVz = vzMs;
       vzMs += 0.5f * (prevAzMs2 + azFiltMs2) * dtSec;
       zM   += 0.5f * (prevVz + vzMs) * dtSec;
@@ -565,7 +677,7 @@ public:
         return;
       }
 
-      // 6) Monotonic maximum positive height latch (never decreases on descent)
+      // 8) Monotonic maximum positive height latch (never decreases on descent)
       if (valid && zM > maxHeightM) {
         maxHeightM = zM;
       }
@@ -578,6 +690,20 @@ public:
 // ============================================================================
 HeightEstimator gEstimator;
 MeasureState    gLocalState = MeasureState::BOOT_CALIBRATING;
+
+void requestImmediateTelemetry() {
+  portENTER_CRITICAL(&gMux);
+  gSendImmediate = true;
+  portEXIT_CRITICAL(&gMux);
+}
+
+bool consumeImmediateTelemetry() {
+  portENTER_CRITICAL(&gMux);
+  bool val = gSendImmediate;
+  gSendImmediate = false;
+  portEXIT_CRITICAL(&gMux);
+  return val;
+}
 
 void publishSnapshot(bool sensorOk, float measuredHz) {
   portENTER_CRITICAL(&gMux);
@@ -716,19 +842,19 @@ void imuTask(void* /*pvParameters*/) {
       if (sensorOk) {
         gEstimator.beginZeroReference();
         gLocalState = MeasureState::INITIALIZING;
-        gSendImmediate = true;
+        requestImmediateTelemetry();
       }
     } else if (cmd == PendingCmd::STOP) {
       if (gLocalState == MeasureState::MEASURING || gLocalState == MeasureState::INITIALIZING) {
         gLocalState = MeasureState::STOPPED;
-        gSendImmediate = true;
+        requestImmediateTelemetry();
       }
     } else if (cmd == PendingCmd::RESET) {
       gEstimator.resetResult();
       if (sensorOk) {
         gLocalState = MeasureState::IDLE;
       }
-      gSendImmediate = true;
+      requestImmediateTelemetry();
     }
 
     // ---- 2. Attempt recovery if sensor offline (always recalibrate) ----
@@ -747,7 +873,7 @@ void imuTask(void* /*pvParameters*/) {
             gLocalState = MeasureState::IDLE;
             lastWake = xTaskGetTickCount();
             prevSampleUs = micros();
-            gSendImmediate = true;
+            requestImmediateTelemetry();
           }
         }
       }
@@ -771,7 +897,7 @@ void imuTask(void* /*pvParameters*/) {
         gLocalState = MeasureState::SENSOR_ERROR;
         gEstimator.valid = false;
         gEstimator.setWarning("Lost I2C communication with BMI160");
-        gSendImmediate = true;
+        requestImmediateTelemetry();
       }
       publishSnapshot(sensorOk, measuredHz);
       continue;
@@ -786,7 +912,7 @@ void imuTask(void* /*pvParameters*/) {
       rateWindowUs = nowUs;
     }
 
-    // ---- 4. Check sensor saturation ----
+    // ---- 4. Check sensor saturation (ignore post-release / catch impact spikes) ----
     bool accelSat = (abs(raw.ax) >= SATURATION_COUNTS ||
                      abs(raw.ay) >= SATURATION_COUNTS ||
                      abs(raw.az) >= SATURATION_COUNTS);
@@ -794,7 +920,8 @@ void imuTask(void* /*pvParameters*/) {
                      abs(raw.gy) >= SATURATION_COUNTS ||
                      abs(raw.gz) >= SATURATION_COUNTS);
 
-    if (gLocalState == MeasureState::MEASURING) {
+    if (gLocalState == MeasureState::MEASURING &&
+        !gEstimator.inBallisticFlight && !gEstimator.throwLocked) {
       if (accelSat) {
         gEstimator.valid = false;
         gEstimator.setWarning("Accelerometer saturated (>16 g); result invalid");
@@ -821,10 +948,14 @@ void imuTask(void* /*pvParameters*/) {
     if (gLocalState == MeasureState::INITIALIZING) {
       if (gEstimator.updateZeroReference(axG, ayG, azG, rawGxRad, rawGyRad, rawGzRad, gyroNormDps)) {
         gLocalState = MeasureState::MEASURING;
-        gSendImmediate = true;
+        requestImmediateTelemetry();
       }
     } else if (gLocalState == MeasureState::MEASURING) {
       gEstimator.updateAhrsAndHeight(axG, ayG, azG, gxRad, gyRad, gzRad, dtSec);
+      if (gEstimator.throwLocked) {
+        gLocalState = MeasureState::STOPPED;
+        requestImmediateTelemetry();
+      }
     }
 
     publishSnapshot(true, measuredHz);
@@ -834,42 +965,67 @@ void imuTask(void* /*pvParameters*/) {
 // ============================================================================
 //  WI-FI & TCP JSON SERVER (ARDUINO LOOP)
 // ============================================================================
-void sendJsonLine(const String& line) {
+void sendJsonLine(const char* line) {
   if (gClient && gClient.connected()) {
     gClient.print(line);
     gClient.print('\n');
   }
 }
 
-String buildTelemetryJson() {
+void escapeJsonString(const char* src, char* dst, size_t dstSize) {
+  size_t j = 0;
+  for (size_t i = 0; src[i] != '\0' && j + 2 < dstSize; i++) {
+    char c = src[i];
+    if (c == '"' || c == '\\') {
+      dst[j++] = '\\';
+      dst[j++] = c;
+    } else if ((uint8_t)c >= 0x20) {
+      dst[j++] = c;
+    }
+  }
+  dst[j] = '\0';
+}
+
+void sendTelemetryJson() {
   SharedSnapshot snap;
   portENTER_CRITICAL(&gMux);
   snap = gSnapshot;
   portEXIT_CRITICAL(&gMux);
 
-  String json = "{";
-  json += "\"type\":\"telemetry\",";
-  json += "\"sensor\":\"BMI160\",";
-  json += "\"state\":\"";      json += stateToString(snap.state); json += "\",";
-  json += "\"sensor_ok\":";    json += snap.sensorOk ? "true" : "false"; json += ",";
-  json += "\"valid\":";        json += snap.valid ? "true" : "false"; json += ",";
-  json += "\"stationary\":";   json += snap.stationary ? "true" : "false"; json += ",";
-  json += "\"max_height_m\":"; json += String(snap.maxHeightM, 4); json += ",";
-  json += "\"sample_hz\":";    json += String(snap.sampleHz, 1); json += ",";
-  json += "\"warning\":\"";    json += snap.warning; json += "\",";
-  json += "\"uptime_ms\":";    json += String(millis());
-  json += "}";
-  return json;
+  char safeWarning[96];
+  escapeJsonString(snap.warning, safeWarning, sizeof(safeWarning));
+
+  char buf[280];
+  snprintf(
+    buf, sizeof(buf),
+    "{\"type\":\"telemetry\",\"sensor\":\"BMI160\",\"state\":\"%s\","
+    "\"sensor_ok\":%s,\"valid\":%s,\"stationary\":%s,"
+    "\"max_height_m\":%.4f,\"sample_hz\":%.1f,\"warning\":\"%s\",\"uptime_ms\":%lu}",
+    stateToString(snap.state),
+    snap.sensorOk ? "true" : "false",
+    snap.valid ? "true" : "false",
+    snap.stationary ? "true" : "false",
+    snap.maxHeightM,
+    snap.sampleHz,
+    safeWarning,
+    (unsigned long)millis()
+  );
+  sendJsonLine(buf);
 }
 
 void sendAck(const char* cmdName, bool ok, const char* note) {
-  String json = "{";
-  json += "\"type\":\"ack\",";
-  json += "\"cmd\":\"";  json += cmdName; json += "\",";
-  json += "\"ok\":";     json += ok ? "true" : "false"; json += ",";
-  json += "\"note\":\""; json += note; json += "\"";
-  json += "}";
-  sendJsonLine(json);
+  char safeCmd[32];
+  char safeNote[96];
+  escapeJsonString(cmdName, safeCmd, sizeof(safeCmd));
+  escapeJsonString(note, safeNote, sizeof(safeNote));
+
+  char buf[192];
+  snprintf(
+    buf, sizeof(buf),
+    "{\"type\":\"ack\",\"cmd\":\"%s\",\"ok\":%s,\"note\":\"%s\"}",
+    safeCmd, ok ? "true" : "false", safeNote
+  );
+  sendJsonLine(buf);
 }
 
 void queueImuCommand(PendingCmd cmd) {
@@ -904,9 +1060,10 @@ void handleCommand(String line) {
     queueImuCommand(PendingCmd::RESET);
     sendAck("RESET", true, "Measurement cleared");
   } else if (line == "STATUS") {
-    sendJsonLine(buildTelemetryJson());
+    sendTelemetryJson();
   } else if (line == "PING") {
-    String pong = "{\"type\":\"pong\",\"uptime_ms\":" + String(millis()) + "}";
+    char pong[64];
+    snprintf(pong, sizeof(pong), "{\"type\":\"pong\",\"uptime_ms\":%lu}", (unsigned long)millis());
     sendJsonLine(pong);
   } else {
     sendAck(line.c_str(), false, "Unknown command");
@@ -1006,7 +1163,7 @@ void loop() {
     gRxBuffer = "";
     Serial.print("[TCP] Client connected from ");
     Serial.println(gClient.remoteIP());
-    sendJsonLine(buildTelemetryJson());
+    sendTelemetryJson();
     gLastTelemetryMs = millis();
   }
 
@@ -1022,10 +1179,9 @@ void loop() {
     }
 
     uint32_t now = millis();
-    if (gSendImmediate || (now - gLastTelemetryMs >= TELEMETRY_PERIOD_MS)) {
-      gSendImmediate   = false;
+    if (consumeImmediateTelemetry() || (now - gLastTelemetryMs >= TELEMETRY_PERIOD_MS)) {
       gLastTelemetryMs = now;
-      sendJsonLine(buildTelemetryJson());
+      sendTelemetryJson();
     }
   } else if (gClient) {
     gClient.stop();

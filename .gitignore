@@ -12,9 +12,11 @@ build/
 dist/
 *.spec
 
-# Logs & temporary files
+# Competition data sheets & logs
+data/
 *.log
 *.csv
+*.xlsx
 
 # Local IDE metadata
 .vscode/.browse.c_cpp.db*
